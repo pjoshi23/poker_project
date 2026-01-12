@@ -4,6 +4,17 @@
 #include <iomanip>
 #include <cmath>
 #include <algorithm>
+#include <chrono>
+#include <signal.h>
+#include <cstring>
+
+// Global flag for signal handling
+volatile sig_atomic_t g_interrupted = 0;
+
+void signal_handler(int signum) {
+    std::cerr << "\n Caught signal " << signum << " (" << strsignal(signum) << ")" << std::endl;
+    g_interrupted = 1;
+}
 
 void OptimizedMCCFRSolver::MemoryStats::print() const {
     std::cout << "\n=== Memory Statistics ===" << std::endl;
@@ -44,7 +55,8 @@ void OptimizedMCCFRSolver::prune_infosets() {
     
     size_t after = infosets_.size();
     if (before > after) {
-        std::cout << "Pruned " << (before - after) << " infosets ("
+        std::cout << "  [PRUNE] Removed " << (before - after) << " infosets ("
+                  << std::fixed << std::setprecision(1)
                   << (100.0 * (before - after) / before) << "%)" << std::endl;
     }
 }
@@ -57,11 +69,9 @@ CompactInfoSet& OptimizedMCCFRSolver::get_or_create_infoset(
         return it->second;
     }
     
-    // Allocate from pool
     size_t needed = CompactInfoSet::memory_size(num_actions);
     void* mem = pool_.allocate(needed);
     
-    // Create new infoset
     CompactInfoSet new_infoset;
     new_infoset.init(num_actions, mem);
     
@@ -70,22 +80,25 @@ CompactInfoSet& OptimizedMCCFRSolver::get_or_create_infoset(
 }
 
 void OptimizedMCCFRSolver::merge(const OptimizedMCCFRSolver& other) {
+    std::cout << "  [MERGE] Merging " << other.infosets_.size() << " infosets..." << std::endl;
+    
+    size_t merged = 0;
+    size_t created = 0;
+    
     for (const auto& pair : other.infosets_) {
         const InfosetKey& key = pair.first;
         const CompactInfoSet& other_info = pair.second;
         
         if (infosets_.find(key) == infosets_.end()) {
-            // New infoset - need to create it
             CompactInfoSet& my_info = get_or_create_infoset(key, other_info.num_actions);
             
-            // Copy values
             for (int i = 0; i < other_info.num_actions; i++) {
                 my_info.set_regret(i, other_info.get_regret(i));
                 my_info.add_strategy_sum(i, other_info.get_strategy_sum(i));
             }
             my_info.visit_count = other_info.visit_count;
+            created++;
         } else {
-            // Accumulate
             CompactInfoSet& my_info = infosets_[key];
             for (int i = 0; i < my_info.num_actions; i++) {
                 float r = my_info.get_regret(i) + other_info.get_regret(i);
@@ -93,8 +106,11 @@ void OptimizedMCCFRSolver::merge(const OptimizedMCCFRSolver& other) {
                 my_info.add_strategy_sum(i, other_info.get_strategy_sum(i));
             }
             my_info.visit_count += other_info.visit_count;
+            merged++;
         }
     }
+    
+    std::cout << "  [MERGE] Created " << created << " new, merged " << merged << " existing" << std::endl;
 }
 
 InfosetKey OptimizedMCCFRSolver::get_infoset_key(const GameState& state, int player) {
@@ -253,7 +269,6 @@ float OptimizedMCCFRSolver::mccfr(GameState state, int training_player, int iter
     std::vector<float> strategy = regret_match(infoset);
     
     if (acting_player == training_player) {
-        // Training player: update
         for (size_t i = 0; i < strategy.size(); i++) {
             infoset.add_strategy_sum(i, strategy[i] * iteration_weight);
         }
@@ -267,7 +282,6 @@ float OptimizedMCCFRSolver::mccfr(GameState state, int training_player, int iter
             node_value += strategy[i] * action_values[i];
         }
         
-        // Update regrets with clamping
         for (size_t i = 0; i < legal_actions.size(); i++) {
             float regret = action_values[i] - node_value;
             infoset.add_regret(i, regret);
@@ -275,7 +289,6 @@ float OptimizedMCCFRSolver::mccfr(GameState state, int training_player, int iter
         
         return node_value;
     } else {
-        // Opponent: sample
         float r = rng.uniform_float();
         int action_idx = 0;
         float cumulative = 0;
@@ -322,12 +335,14 @@ std::vector<float> OptimizedMCCFRSolver::get_strategy(const GameState& state, in
     return strategy;
 }
 
-// Implementation continues with solve_situation and solve_with_ranges
-// (Same logic as original solver.cpp but using OptimizedMCCFRSolver methods)
-
 void OptimizedMCCFRSolver::solve_situation(int hero_card1, int hero_card2, int hero_position,
                                            const std::vector<int>& board, const std::string& history,
                                            int iterations) {
+    std::cout << "[INIT] Starting solve_situation..." << std::endl;
+    std::cout << "[INIT] Hero cards: " << card_to_string(hero_card1) << card_to_string(hero_card2) << std::endl;
+    std::cout << "[INIT] Position: " << hero_position << std::endl;
+    std::cout << "[INIT] Iterations: " << iterations << std::endl;
+    
     int aggression_score = 0;
     for (char c : history) {
         if (c == 'P' || c == 'o' || c == 's' || c == 'h' || c == 't' || c == 'q' || c == 'A') 
@@ -339,21 +354,25 @@ void OptimizedMCCFRSolver::solve_situation(int hero_card1, int hero_card2, int h
     if (aggression_score >= 2) percentile = 0.15f;
     if (aggression_score >= 3) percentile = 0.08f;
     
-    std::cout << "Heuristic: Detected aggression score " << aggression_score 
+    std::cout << "[RANGES] Heuristic: Detected aggression score " << aggression_score 
               << ", assigning Top " << (int)(percentile*100) << "% ranges." << std::endl;
 
+    std::cout << "[RANGES] Creating hero range..." << std::endl;
     Range hero_range = Range::top_percent(percentile);
+    std::cout << "[RANGES] Creating villain range..." << std::endl;
     Range villain_range = Range::top_percent(percentile);
     
     if (!board.empty() && aggression_score >= 1) {
+        std::cout << "[RANGES] Filtering ranges by board strength..." << std::endl;
         hero_range.filter_by_strength(board, SCORE_PAIR, 0.1f);
         villain_range.filter_by_strength(board, SCORE_PAIR, 0.1f);
-        std::cout << "Heuristic: Postflop aggression + Board -> Filtered ranges for Pair+ (10% bluffs)" 
-                  << std::endl;
+        std::cout << "[RANGES] Filtered for Pair+ (10% bluffs)" << std::endl;
     }
     
+    std::cout << "[RANGES] Setting hero hand weight..." << std::endl;
     hero_range.set_weight(hero_card1, hero_card2, 1.0f);
     
+    std::cout << "[SOLVE] Calling solve_with_ranges..." << std::endl;
     solve_with_ranges(hero_position, board, history, iterations, 
                      hero_range, villain_range, hero_card1, hero_card2);
 }
@@ -362,13 +381,19 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
                                              const std::string& history, int iterations,
                                              const Range& hero_range, const Range& villain_range,
                                              int target_h1, int target_h2) {
-    std::cout << "=== Memory-Optimized Solver ===" << std::endl;
+    // Setup signal handlers
+    signal(SIGTERM, signal_handler);
+    signal(SIGINT, signal_handler);
+    signal(SIGSEGV, signal_handler);
+    signal(SIGABRT, signal_handler);
+    
+    std::cout << "\n=== Memory-Optimized Solver ===" << std::endl;
     std::cout << "Using compressed int16_t storage (4x memory reduction)" << std::endl;
     std::cout << "Pruning threshold: " << MIN_VISIT_COUNT << " visits, " 
               << REGRET_PRUNE_THRESHOLD << " regret" << std::endl;
     std::cout << std::endl;
     
-    // Build base state (same as original)
+    std::cout << "[STATE] Building base state..." << std::endl;
     GameState base_state;
     base_state.pot = BLIND_SB + BLIND_BB;
     base_state.p0_stack = STARTING_STACK - BLIND_SB;
@@ -378,7 +403,7 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
     base_state.betting_round = 0;
     base_state.acting_player = 0;
     
-    // Apply history (parsing logic same as original)
+    std::cout << "[HISTORY] Parsing action history..." << std::endl;
     std::vector<std::string> rounds;
     std::string current_round = "";
     for (char c : history) {
@@ -394,9 +419,12 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
     if (!current_round.empty()) {
         rounds.push_back(current_round);
     }
+    std::cout << "[HISTORY] Found " << rounds.size() << " betting rounds in history" << std::endl;
     
     for (size_t round_idx = 0; round_idx < rounds.size(); round_idx++) {
         const std::string& round_actions = rounds[round_idx];
+        std::cout << "[HISTORY] Round " << round_idx << ": " << round_actions << std::endl;
+        
         if (round_idx > 0) {
             base_state.betting_round = round_idx;
             base_state.p0_invested_this_round = 0;
@@ -422,63 +450,112 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
         }
     }
     
+    std::cout << "[BOARD] Adding board cards..." << std::endl;
     for (int card : board) {
         base_state.add_board(card);
+        std::cout << "[BOARD] Added: " << card_to_string(card) << std::endl;
     }
     
     if (board.size() >= 3 && base_state.betting_round < 1) base_state.betting_round = 1;
     if (board.size() >= 4 && base_state.betting_round < 2) base_state.betting_round = 2;
     if (board.size() >= 5 && base_state.betting_round < 3) base_state.betting_round = 3;
     
-    // Multi-threading
+    std::cout << "[STATE] Final betting round: " << base_state.betting_round << std::endl;
+    std::cout << "[STATE] Pot: " << base_state.pot << std::endl;
+    
     int num_threads = std::thread::hardware_concurrency();
     if (num_threads == 0) num_threads = 4;
     if (iterations < 1000) num_threads = 1;
     
-    std::cout << "Training with " << num_threads << " threads..." << std::endl;
+    std::cout << "\n[THREADS] Detected " << std::thread::hardware_concurrency() << " hardware threads" << std::endl;
+    std::cout << "[THREADS] Using " << num_threads << " threads for training" << std::endl;
+    std::cout << "[THREADS] Iterations per thread: " << (iterations / num_threads) << std::endl;
     
     std::vector<std::thread> threads;
     std::vector<OptimizedMCCFRSolver> thread_solvers(num_threads);
     
     int iters_per_thread = iterations / num_threads;
     
+    std::cout << "\n[TRAINING] Starting training threads..." << std::endl;
+    auto training_start = std::chrono::high_resolution_clock::now();
+    
     auto thread_task = [&](int thread_id, int my_iters) {
-        SimpleRNG my_rng(thread_id + 12345);
+        std::cout << "[THREAD-" << thread_id << "] Started with " << my_iters << " iterations" << std::endl;
         
-        for (int i = 0; i < my_iters; i++) {
-            // Periodic pruning
-            if (i > 0 && i % PRUNE_INTERVAL == 0 && thread_id == 0) {
-                thread_solvers[thread_id].prune_infosets();
+        SimpleRNG my_rng(thread_id + 12345);
+        int report_interval = std::max(1, my_iters / 20);
+        
+        try {
+            for (int i = 0; i < my_iters; i++) {
+                if (g_interrupted) {
+                    std::cerr << "[THREAD-" << thread_id << "] Interrupted at iteration " << i << std::endl;
+                    break;
+                }
+                
+                if (thread_id == 0 && i % report_interval == 0 && i > 0) {
+                    auto now = std::chrono::high_resolution_clock::now();
+                    auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - training_start).count();
+                    float progress = (float)i / my_iters * 100.0f;
+                    float its_per_sec = (float)i / std::max(1.0, (double)elapsed);
+                    
+                    std::cout << "[PROGRESS] " << std::fixed << std::setprecision(1) 
+                              << progress << "% (" << i << "/" << my_iters << ") "
+                              << "- " << (int)its_per_sec << " it/s "
+                              << "- Infosets: " << thread_solvers[thread_id].infosets_.size()
+                              << " - Elapsed: " << elapsed << "s" << std::endl;
+                }
+                
+                if (i > 0 && i % PRUNE_INTERVAL == 0 && thread_id == 0) {
+                    std::cout << "[PRUNE] Iteration " << i << " - Running pruning..." << std::endl;
+                    thread_solvers[thread_id].prune_infosets();
+                }
+                
+                std::vector<bool> dead_cards(52, false);
+                for (int c : board) dead_cards[c] = true;
+                
+                std::pair<int, int> hero_hand = hero_range.sample(my_rng, dead_cards);
+                if (hero_hand.first == -1) {
+                    if (i < 10) {
+                        std::cerr << "[THREAD-" << thread_id << "] WARNING: Failed to sample hero hand at iteration " << i << std::endl;
+                    }
+                    continue;
+                }
+                
+                dead_cards[hero_hand.first] = true;
+                dead_cards[hero_hand.second] = true;
+                
+                std::pair<int, int> villain_hand = villain_range.sample(my_rng, dead_cards);
+                if (villain_hand.first == -1) {
+                    if (i < 10) {
+                        std::cerr << "[THREAD-" << thread_id << "] WARNING: Failed to sample villain hand at iteration " << i << std::endl;
+                    }
+                    continue;
+                }
+                
+                GameState iter_state = base_state;
+                
+                if (hero_position == 0) {
+                    iter_state.p0_card1 = hero_hand.first;
+                    iter_state.p0_card2 = hero_hand.second;
+                    iter_state.p1_card1 = villain_hand.first;
+                    iter_state.p1_card2 = villain_hand.second;
+                } else {
+                    iter_state.p1_card1 = hero_hand.first;
+                    iter_state.p1_card2 = hero_hand.second;
+                    iter_state.p0_card1 = villain_hand.first;
+                    iter_state.p0_card2 = villain_hand.second;
+                }
+                
+                int iter_weight = std::max(1, i);
+                thread_solvers[thread_id].mccfr(iter_state, i % 2, iter_weight);
             }
             
-            std::vector<bool> dead_cards(52, false);
-            for (int c : board) dead_cards[c] = true;
+            std::cout << "[THREAD-" << thread_id << "] Completed successfully" << std::endl;
             
-            std::pair<int, int> hero_hand = hero_range.sample(my_rng, dead_cards);
-            if (hero_hand.first == -1) continue;
-            
-            dead_cards[hero_hand.first] = true;
-            dead_cards[hero_hand.second] = true;
-            
-            std::pair<int, int> villain_hand = villain_range.sample(my_rng, dead_cards);
-            if (villain_hand.first == -1) continue;
-            
-            GameState iter_state = base_state;
-            
-            if (hero_position == 0) {
-                iter_state.p0_card1 = hero_hand.first;
-                iter_state.p0_card2 = hero_hand.second;
-                iter_state.p1_card1 = villain_hand.first;
-                iter_state.p1_card2 = villain_hand.second;
-            } else {
-                iter_state.p1_card1 = hero_hand.first;
-                iter_state.p1_card2 = hero_hand.second;
-                iter_state.p0_card1 = villain_hand.first;
-                iter_state.p0_card2 = villain_hand.second;
-            }
-            
-            int iter_weight = std::max(1, i);
-            thread_solvers[thread_id].mccfr(iter_state, i % 2, iter_weight);
+        } catch (const std::exception& e) {
+            std::cerr << "[THREAD-" << thread_id << "] ❌ EXCEPTION: " << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << "[THREAD-" << thread_id << "] ❌ UNKNOWN EXCEPTION" << std::endl;
         }
     };
     
@@ -486,25 +563,41 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
         threads.emplace_back(thread_task, t, iters_per_thread);
     }
     
-    for (auto& t : threads) {
-        if (t.joinable()) t.join();
+    std::cout << "[TRAINING] All threads launched, waiting for completion..." << std::endl;
+    
+    for (int t = 0; t < num_threads; t++) {
+        if (threads[t].joinable()) {
+            std::cout << "[TRAINING] Joining thread " << t << "..." << std::endl;
+            threads[t].join();
+            std::cout << "[TRAINING] Thread " << t << " joined" << std::endl;
+        }
     }
     
-    std::cout << "Merging results..." << std::endl;
+    auto training_end = std::chrono::high_resolution_clock::now();
+    auto training_duration = std::chrono::duration_cast<std::chrono::seconds>(training_end - training_start).count();
+    
+    std::cout << "\n[TRAINING] All threads completed in " << training_duration << " seconds" << std::endl;
+    std::cout << "[MERGE] Merging " << num_threads << " thread results..." << std::endl;
+    
     for (int t = 0; t < num_threads; t++) {
+        std::cout << "[MERGE] Merging thread " << t << " (" << thread_solvers[t].infosets_.size() << " infosets)..." << std::endl;
         this->merge(thread_solvers[t]);
     }
     
-    // Final pruning
+    std::cout << "[MERGE] Merge complete" << std::endl;
+    
+    std::cout << "\n[PRUNE] Final pruning..." << std::endl;
     prune_infosets();
     
     auto stats = get_memory_stats();
     stats.print();
     
-    std::cout << "Training complete!" << std::endl;
+    std::cout << "\n✅ Training complete! Total infosets: " << infosets_.size() << std::endl;
+    std::cout << "Total training time: " << training_duration << " seconds" << std::endl;
+    std::cout << "Iterations per second: " << (iterations / std::max(1.0, (double)training_duration)) << std::endl;
     
-    // Display strategy for target hand
     if (target_h1 != -1) {
+        std::cout << "\n[STRATEGY] Computing strategy for target hand..." << std::endl;
         GameState display_state = base_state;
         if (hero_position == 0) {
             display_state.p0_card1 = target_h1;
@@ -515,6 +608,7 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
         }
         
         if (display_state.is_chance_node()) {
+            std::cout << "[STRATEGY] Handling chance node..." << std::endl;
             std::vector<bool> used(DECK_SIZE, false);
             used[target_h1] = true;
             used[target_h2] = true;
@@ -551,4 +645,6 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
                       << (strategy[i] * 100) << "%" << std::endl;
         }
     }
+    
+    std::cout << "\n[COMPLETE] solve_with_ranges finished successfully" << std::endl;
 }
