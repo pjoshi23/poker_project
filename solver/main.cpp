@@ -1,5 +1,5 @@
 #include "nlh.h"
-#include "solver.h"
+#include "solver_optimized.h"
 #include <iostream>
 #include <vector>
 
@@ -70,7 +70,8 @@ int main(int argc, char* argv[]) {
     }
     
     // Run solver
-    MCCFRSolver solver;
+    // ...
+    OptimizedMCCFRSolver solver;
     solver.solve_situation(card1, card2, position, board, history, iterations);
     
     return 0;
