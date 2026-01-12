@@ -144,21 +144,12 @@ std::vector<float> OptimizedMCCFRSolver::regret_match(const CompactInfoSet& info
     int n = infoset.num_actions;
     std::vector<float> strategy(n);
     
-    float sum_positive = 0;
-    for (int i = 0; i < n; i++) {
-        float r = infoset.get_regret(i);
-        sum_positive += std::max(0.0f, r);
-    }
+    // Use stack-allocated aligned buffer for SIMD
+    simd::AlignedFloats regrets_f;
+    infoset.decompress_regrets(regrets_f.ptr());
     
-    if (sum_positive > 0) {
-        for (int i = 0; i < n; i++) {
-            strategy[i] = std::max(0.0f, infoset.get_regret(i)) / sum_positive;
-        }
-    } else {
-        for (int i = 0; i < n; i++) {
-            strategy[i] = 1.0f / n;
-        }
-    }
+    // Use SIMD regret matching (sum + normalize)
+    simd::regret_match(regrets_f.ptr(), strategy.data(), n);
     
     return strategy;
 }
@@ -269,9 +260,7 @@ float OptimizedMCCFRSolver::mccfr(GameState state, int training_player, int iter
     std::vector<float> strategy = regret_match(infoset);
     
     if (acting_player == training_player) {
-        for (size_t i = 0; i < strategy.size(); i++) {
-            infoset.add_strategy_sum(i, strategy[i] * iteration_weight);
-        }
+        infoset.add_strategy_sums_batch(strategy.data(), (float)iteration_weight);
         
         std::vector<float> action_values(legal_actions.size());
         float node_value = 0;
@@ -282,10 +271,11 @@ float OptimizedMCCFRSolver::mccfr(GameState state, int training_player, int iter
             node_value += strategy[i] * action_values[i];
         }
         
+        simd::AlignedFloats regrets_to_add;
         for (size_t i = 0; i < legal_actions.size(); i++) {
-            float regret = action_values[i] - node_value;
-            infoset.add_regret(i, regret);
+            regrets_to_add[i] = action_values[i] - node_value;
         }
+        infoset.add_regrets_batch(regrets_to_add.ptr());
         
         return node_value;
     } else {
@@ -315,22 +305,17 @@ std::vector<float> OptimizedMCCFRSolver::get_strategy(const GameState& state, in
     }
     
     const CompactInfoSet& infoset = infosets_[key];
-    std::vector<float> strategy(infoset.num_actions);
+    int n = infoset.num_actions;
+    std::vector<float> strategy(n);
     
-    float sum = 0;
-    for (int i = 0; i < infoset.num_actions; i++) {
-        sum += infoset.get_strategy_sum(i);
-    }
+    // Use stack-allocated aligned buffer for SIMD
+    simd::AlignedFloats sums_f;
+    infoset.decompress_strategy_sums(sums_f.ptr());
     
-    if (sum > 0) {
-        for (int i = 0; i < infoset.num_actions; i++) {
-            strategy[i] = infoset.get_strategy_sum(i) / sum;
-        }
-    } else {
-        for (int i = 0; i < infoset.num_actions; i++) {
-            strategy[i] = 1.0f / infoset.num_actions;
-        }
-    }
+    // Note: get_strategy sums are all non-negative by definition, 
+    // but normalize_positive handles negative just in case.
+    float sum = simd::sum_positive(sums_f.ptr(), n);
+    simd::normalize_positive(sums_f.ptr(), strategy.data(), n, sum);
     
     return strategy;
 }

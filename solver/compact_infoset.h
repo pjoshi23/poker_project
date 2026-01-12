@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <cmath>
+#include "simd_utils.h"
 
 // Compressed InfoSet using int16_t instead of float
 // Provides 4x memory reduction with minimal accuracy loss
@@ -100,6 +101,51 @@ struct CompactInfoSet {
         if (idx >= num_actions) return 0.0f;
         return decompress_value(strategy_sum[idx], strategy_scale);
     }
+
+    // Batch decompression for SIMD
+    void decompress_regrets(float* out_floats) const {
+        for (int i = 0; i < num_actions; i++) {
+            out_floats[i] = static_cast<float>(regret[i]) * regret_scale;
+        }
+    }
+
+    void decompress_strategy_sums(float* out_floats) const {
+        simd::decompress_batch(strategy_sum, out_floats, num_actions, strategy_scale);
+    }
+
+    // SIMD Batch Update for regrets
+    void add_regrets_batch(const float* deltas) {
+        simd::AlignedFloats current;
+        simd::decompress_batch(regret, current.ptr(), num_actions, regret_scale);
+        
+        // Add deltas and apply max(0)
+        simd::vadd(current.ptr(), deltas, num_actions);
+        simd::vmax_zero(current.ptr(), num_actions);
+        
+        // Check if rescaling is needed
+        float max_val = simd::max_abs(current.ptr(), num_actions);
+        if (max_val > regret_scale * INT16_MAX_F * 0.9f) {
+            regret_scale = max_val / (INT16_MAX_F * 0.8f);
+        }
+        
+        // Compress back
+        simd::compress_batch(current.ptr(), regret, num_actions, regret_scale);
+    }
+
+    // SIMD Batch Update for strategy sums
+    void add_strategy_sums_batch(const float* values, float weight) {
+        simd::AlignedFloats current;
+        simd::decompress_batch(strategy_sum, current.ptr(), num_actions, strategy_scale);
+        
+        simd::vadd_weighted(current.ptr(), values, weight, num_actions);
+        
+        float max_val = simd::max_abs(current.ptr(), num_actions);
+        if (max_val > strategy_scale * INT16_MAX_F * 0.9f) {
+            strategy_scale = max_val / (INT16_MAX_F * 0.8f);
+        }
+        
+        simd::compress_batch(current.ptr(), strategy_sum, num_actions, strategy_scale);
+    }
     
     // Increment visit counter (for pruning)
     void increment_visits() {
@@ -171,6 +217,15 @@ struct InfosetKey {
 
 struct InfosetKeyHash {
     size_t operator()(const InfosetKey& k) const {
-        return k.cards_board ^ (k.history + 0x9e3779b9 + (k.cards_board << 6) + (k.cards_board >> 2));
+        // wyhash-style mixing for better distribution and fewer collisions
+        // Uses 128-bit multiply and fold for high-quality hashing
+        uint64_t a = k.cards_board ^ 0x2d358dccaa6c78a5ULL;
+        uint64_t b = k.history ^ 0x8bb84b93962eacc9ULL;
+        
+        // 128-bit multiply using __uint128_t (GCC/Clang)
+        __uint128_t r = static_cast<__uint128_t>(a) * static_cast<__uint128_t>(b);
+        
+        // Fold the 128-bit result to 64-bit
+        return static_cast<size_t>(r ^ (r >> 64));
     }
 };

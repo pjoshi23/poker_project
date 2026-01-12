@@ -3,6 +3,7 @@
 #include "ranges.h"
 #include "compact_infoset.h"
 #include "infoset_pool.h"
+#include "simd_utils.h"
 #include <unordered_map>
 #include <vector>
 #include <string>
