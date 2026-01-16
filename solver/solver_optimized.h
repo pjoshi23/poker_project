@@ -13,6 +13,14 @@
 class OptimizedMCCFRSolver {
 public:
     // Pruning thresholds
+
+    static constexpr bool USE_CFR_PLUS = true;           // Enable CFR+
+    static constexpr bool USE_DISCOUNTING = true;        // Enable discounting
+    static constexpr int DISCOUNT_INTERVAL = 10000;      // Discount every N iterations
+    static constexpr float REGRET_DISCOUNT_ALPHA = 1.5f;
+    static constexpr float STRATEGY_DISCOUNT_BETA = 0.5f;
+    static constexpr int DISCOUNT_THRESHOLD = 50000;
+
     static constexpr int MIN_VISIT_COUNT = 10;
     static constexpr float REGRET_PRUNE_THRESHOLD = 0.01f;
     static constexpr int PRUNE_INTERVAL = 50000; // Prune every N iterations
@@ -49,8 +57,11 @@ public:
     
     // Prune low-value infosets
     void prune_infosets();
+
+    void apply_cfr_enhancements(int current_iteration);
     
 private:
+    int total_iterations_ = 0;
     std::unordered_map<InfosetKey, CompactInfoSet, InfosetKeyHash> infosets_;
     InfoSetPool pool_;
     size_t pruned_count_ = 0;

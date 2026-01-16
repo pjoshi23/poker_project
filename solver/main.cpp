@@ -1,34 +1,64 @@
 #include "nlh.h"
-#include "solver_optimized.h"
+#include "solver_multiway.h"
+#include "multiway.h"
 #include <iostream>
 #include <vector>
 
+// Global for signal handling
+volatile sig_atomic_t g_interrupted = 0;
+
+void signal_handler(int signum) {
+    std::cerr << "\nCaught signal " << signum << std::endl;
+    g_interrupted = 1;
+}
+
 int main(int argc, char* argv[]) {
-    std::cout << "=== No-Limit Hold'em MCCFR Solver ===" << std::endl;
+    std::cout << "=== No-Limit Hold'em Multiway MCCFR Solver ===" << std::endl;
     std::cout << std::endl;
     
-    if (argc < 6) {
-        std::cout << "Usage: ./nlh_solver <cards> <position> <board> <history> <iterations>" << std::endl;
+    if (argc < 7) {
+        std::cout << "Usage: ./nlh_solver <cards> <num_players> <position> <board> <history> <iterations>" << std::endl;
         std::cout << std::endl;
-        std::cout << "History format: Use | to separate betting rounds" << std::endl;
-        std::cout << "  Actions: F=fold, k=check, C=call, q=25%, t=33%, h=50%, s=75%, P=pot, o=150%, A=allin" << std::endl;
+        std::cout << "Arguments:" << std::endl;
+        std::cout << "  <cards>        Your hole cards (e.g., AhKs)" << std::endl;
+        std::cout << "  <num_players>  2-9 players at the table" << std::endl;
+        std::cout << "  <position>     0=SB, 1=BB, 2=UTG, ..., (n-1)=BTN" << std::endl;
+        std::cout << "  <board>        Board cards or '-' for none" << std::endl;
+        std::cout << "  <history>      Action history or '-' for none" << std::endl;
+        std::cout << "  <iterations>   Number of MCCFR iterations" << std::endl;
+        std::cout << std::endl;
+        std::cout << "Position Guide:" << std::endl;
+        std::cout << "  Heads-up (2):   0=SB/BTN, 1=BB" << std::endl;
+        std::cout << "  6-max (6):      0=SB, 1=BB, 2=UTG, 3=MP, 4=CO, 5=BTN" << std::endl;
+        std::cout << "  Full Ring (9):  0=SB, 1=BB, 2=UTG, 3=UTG+1, 4=MP, 5=MP+1, 6=LJ, 7=HJ, 8=BTN" << std::endl;
         std::cout << std::endl;
         std::cout << "Examples:" << std::endl;
-        std::cout << "  ./nlh_solver AhKs 0 - - 10000                # AK in SB, preflop" << std::endl;
-        std::cout << "  ./nlh_solver AhKs 0 - C 10000                # AK in SB after completing to BB" << std::endl;
-        std::cout << "  ./nlh_solver QhQd 1 Ah9s2c - 50000           # QQ in BB on flop, no action" << std::endl;
-        std::cout << "  ./nlh_solver 7h8h 0 6h9hTc CC|k 20000        # 78s OOP, limped pot, checks flop" << std::endl;
-        std::cout << "  ./nlh_solver 6h7h 0 AdKdQd CC|kP 10000       # 67s facing flop bet after limp" << std::endl;
-        std::cout << "  ./nlh_solver AhKs 0 AdKdQd CPC|k 10000       # AK after 3bet pot, checks flop" << std::endl;
+        std::cout << "  ./nlh_solver AhKs 2 0 - - 10000              # Heads-up: AK in SB" << std::endl;
+        std::cout << "  ./nlh_solver AhKs 6 5 - - 100000             # 6-max: AK on BTN" << std::endl;
+        std::cout << "  ./nlh_solver QhQd 9 2 Ah9s2c - 50000         # 9-max: QQ UTG on flop" << std::endl;
+        std::cout << "  ./nlh_solver 7h8h 6 4 6h9hTc CC|kP 20000     # 6-max CO: 78s on flop" << std::endl;
         return 0;
     }
     
     // Parse arguments
     std::string cards_str = argv[1];
-    int position = std::stoi(argv[2]);
-    std::string board_str = argv[3];
-    std::string history_str = argv[4];
-    int iterations = std::stoi(argv[5]);
+    int num_players = std::stoi(argv[2]);
+    int position = std::stoi(argv[3]);
+    std::string board_str = argv[4];
+    std::string history_str = argv[5];
+    int iterations = std::stoi(argv[6]);
+    
+    // Validate num_players
+    if (num_players < 2 || num_players > 9) {
+        std::cerr << "Error: num_players must be 2-9" << std::endl;
+        return 1;
+    }
+    
+    // Validate position
+    if (position < 0 || position >= num_players) {
+        std::cerr << "Error: position must be 0 to " << (num_players - 1) << std::endl;
+        return 1;
+    }
     
     // Parse hero cards
     if (cards_str.length() < 4) {
@@ -58,21 +88,19 @@ int main(int argc, char* argv[]) {
     // Parse history
     std::string history = (history_str == "-") ? "" : history_str;
     
-    // Validate
-    if (position != 0 && position != 1) {
-        std::cerr << "Error: Position must be 0 (SB) or 1 (BB)" << std::endl;
-        return 1;
-    }
-    
+    // Validate iterations
     if (iterations < 1) {
         std::cerr << "Error: Iterations must be positive" << std::endl;
         return 1;
     }
     
-    // Run solver
-    // ...
-    OptimizedMCCFRSolver solver;
-    solver.solve_situation(card1, card2, position, board, history, iterations);
+    // Setup signal handlers
+    signal(SIGTERM, signal_handler);
+    signal(SIGINT, signal_handler);
+    
+    // Run multiway solver
+    MultiwaySolver solver;
+    solver.solve_situation(card1, card2, num_players, position, board, history, iterations);
     
     return 0;
 }

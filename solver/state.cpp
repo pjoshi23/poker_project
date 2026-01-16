@@ -1,26 +1,53 @@
 #include "state.h"
 #include <algorithm>
 #include <cmath>
+// #include "abstraction.h"
+// #include "action_abstraction.h"
 
 void GameState::add_history(char c) {
-    if (history_count < MAX_HISTORY) {
-        history[history_count++] = c;
-    }
+    // FNV-1a mix
+    history_hash = (history_hash ^ static_cast<uint64_t>(c)) * 1099511628211ULL;
+    history_count++;
+    last_action = c;
 }
 
 void GameState::add_board(int card) {
     if (board_count < MAX_BOARD) {
         board[board_count++] = card;
+        update_street_hashes();
     }
 }
 
-std::string GameState::history_str() const {
-    return std::string(history, history_count);
+void GameState::update_street_hashes() {
+    auto mix = [](uint64_t& h, uint64_t v) {
+        h = (h ^ v) * 1099511628211ULL;
+    };
+        
+    for (int p = 0; p < 2; p++) {
+        uint64_t h = 14695981039346656037ULL;
+        mix(h, betting_round);
+            
+        int c1 = (p == 0) ? p0_card1 : p1_card1;
+        int c2 = (p == 0) ? p0_card2 : p1_card2;
+        
+        // Use abstraction instead of exact cards
+        if (c1 != -1 && c2 != -1) {
+            int bucket = HandAbstraction::get_bucket(c1, c2, board, board_count, betting_round);
+            mix(h, bucket);
+        }
+        
+        // Still include board cards
+        for (int i = 0; i < board_count; i++) {
+            mix(h, board[i]);
+        }
+        
+        street_hashes[p] = h;
+    }
 }
 
 bool GameState::is_terminal() const {
     // Someone folded
-    if (history_count > 0 && history[history_count - 1] == 'F') {
+    if (last_action == 'F') {
         return true;
     }
     
@@ -54,65 +81,7 @@ bool GameState::is_chance_node() const {
 }
 
 std::vector<Action> GameState::get_legal_actions() const {
-    std::vector<Action> actions;
-    
-    // No actions at terminal states
-    if (is_terminal()) return actions;
-    
-    float my_stack = (acting_player == 0) ? p0_stack : p1_stack;
-    float opp_stack = (acting_player == 0) ? p1_stack : p0_stack;
-    float my_invested = (acting_player == 0) ? p0_invested_this_round : p1_invested_this_round;
-    float opp_invested = (acting_player == 0) ? p1_invested_this_round : p0_invested_this_round;
-    float to_call = opp_invested - my_invested;
-    
-    // Can't act with no stack
-    if (my_stack <= 0.001f) return actions;
-    
-    // If opponent is all-in, can only fold or call
-    if (opp_stack <= 0.001f && to_call > 0.001f) {
-        actions.push_back(Action::FOLD);
-        actions.push_back(Action::CHECK_CALL);
-        return actions;
-    }
-    
-    // Can fold if facing a bet
-    if (to_call > 0.001f) {
-        actions.push_back(Action::FOLD);
-    }
-    
-    // Can always check or call
-    actions.push_back(Action::CHECK_CALL);
-    
-    // Can bet/raise if not all-in and opponent has stack
-    if (to_call < my_stack - 0.01f && opp_stack > 0.01f) {
-        float pot_after_call = pot + to_call;
-        
-        // Add bet sizes that fit in both stacks
-        for (int i = 0; i < NUM_BET_SIZES; i++) {
-            float bet_amount = pot_after_call * BET_SIZES[i];
-            float total_cost = to_call + bet_amount;
-            
-            if (total_cost < my_stack - 0.05f && bet_amount < opp_stack - 0.05f) {
-                Action bet_action;
-                switch(i) {
-                    case 0: bet_action = Action::BET_25; break;
-                    case 1: bet_action = Action::BET_33; break;
-                    case 2: bet_action = Action::BET_50; break;
-                    case 3: bet_action = Action::BET_75; break;
-                    case 4: bet_action = Action::BET_POT; break;
-                    case 5: bet_action = Action::BET_150; break;
-                }
-                actions.push_back(bet_action);
-            }
-        }
-        
-        // Can always go all-in if we have more stack than opponent needs to call
-        if (my_stack > 0.1f) {
-            actions.push_back(Action::ALL_IN);
-        }
-    }
-    
-    return actions;
+    return ActionAbstraction::get_abstract_actions(*this);
 }
 
 GameState apply_action(const GameState& state, Action action) {
@@ -160,10 +129,12 @@ GameState apply_action(const GameState& state, Action action) {
             next.p0_invested_this_round = 0;
             next.p1_invested_this_round = 0;
             next.acting_player = 0;  // OOP acts first postflop
+            next.update_street_hashes();
             
             // If we've completed all streets, mark as terminal
             if (next.betting_round > 3 && next.board_count == 5) {
                 next.betting_round = 4;  // Signal showdown
+                next.update_street_hashes();
             }
         } else {
             next.acting_player = 1 - state.acting_player;

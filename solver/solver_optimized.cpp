@@ -16,6 +16,64 @@ void signal_handler(int signum) {
     g_interrupted = 1;
 }
 
+void OptimizedMCCFRSolver::apply_cfr_enhancements(int current_iteration) {
+    total_iterations_ = current_iteration;
+    
+    // CFR+: Reset negative regrets to zero
+    if (USE_CFR_PLUS) {
+        for (auto& pair : infosets_) {
+            CompactInfoSet& infoset = pair.second;
+            
+            // Get regrets and clamp to non-negative
+            simd::AlignedFloats regrets;
+            infoset.decompress_regrets(regrets.ptr());
+            
+            for (int i = 0; i < infoset.num_actions; i++) {
+                if (regrets[i] < 0.0f) {
+                    regrets[i] = 0.0f;
+                }
+            }
+            
+            // Compress back
+            simd::compress_batch(regrets.ptr(), infoset.regret, 
+                               infoset.num_actions, infoset.regret_scale);
+        }
+    }
+    
+    // Discounted CFR: Reduce weight of old data
+    if (USE_DISCOUNTING && current_iteration > DISCOUNT_THRESHOLD) {
+        float t_ratio = (float)current_iteration / DISCOUNT_THRESHOLD;
+        float regret_discount = std::pow(t_ratio, REGRET_DISCOUNT_ALPHA);
+        float strategy_discount = std::pow(t_ratio, STRATEGY_DISCOUNT_BETA);
+        
+        for (auto& pair : infosets_) {
+            CompactInfoSet& infoset = pair.second;
+            
+            // Discount regrets (more aggressive)
+            simd::AlignedFloats regrets;
+            infoset.decompress_regrets(regrets.ptr());
+            for (int i = 0; i < infoset.num_actions; i++) {
+                regrets[i] /= regret_discount;
+            }
+            simd::compress_batch(regrets.ptr(), infoset.regret, 
+                               infoset.num_actions, infoset.regret_scale);
+            
+            // Discount strategy sums (less aggressive)
+            simd::AlignedFloats sums;
+            infoset.decompress_strategy_sums(sums.ptr());
+            for (int i = 0; i < infoset.num_actions; i++) {
+                sums[i] /= strategy_discount;
+            }
+            simd::compress_batch(sums.ptr(), infoset.strategy_sum, 
+                               infoset.num_actions, infoset.strategy_scale);
+        }
+        
+        std::cout << "  [DISCOUNT] Applied at iteration " << current_iteration
+                  << " (regret: /" << regret_discount 
+                  << ", strategy: /" << strategy_discount << ")" << std::endl;
+    }
+}
+
 void OptimizedMCCFRSolver::MemoryStats::print() const {
     std::cout << "\n=== Memory Statistics ===" << std::endl;
     std::cout << "Total Infosets: " << total_infosets << std::endl;
@@ -114,41 +172,18 @@ void OptimizedMCCFRSolver::merge(const OptimizedMCCFRSolver& other) {
 }
 
 InfosetKey OptimizedMCCFRSolver::get_infoset_key(const GameState& state, int player) {
-    uint64_t cards_hash = 14695981039346656037ULL;
-    
-    auto mix = [](uint64_t& h, uint64_t v) {
-        h = (h ^ v) * 1099511628211ULL;
-    };
-    
-    mix(cards_hash, state.betting_round);
-    
-    int c1 = (player == 0) ? state.p0_card1 : state.p1_card1;
-    int c2 = (player == 0) ? state.p0_card2 : state.p1_card2;
-    if (c1 > c2) std::swap(c1, c2);
-    mix(cards_hash, c1);
-    mix(cards_hash, c2);
-    
-    for (int i = 0; i < state.board_count; i++) {
-        mix(cards_hash, state.board[i]);
-    }
-    
-    uint64_t hist_hash = 14695981039346656037ULL;
-    for (int i = 0; i < state.history_count; i++) {
-        mix(hist_hash, state.history[i]);
-    }
-    
-    return {cards_hash, hist_hash};
+    // Both parts of the key are now pre-computed and rolling!
+    return {state.street_hashes[player], state.history_hash};
 }
 
 std::vector<float> OptimizedMCCFRSolver::regret_match(const CompactInfoSet& infoset) {
     int n = infoset.num_actions;
     std::vector<float> strategy(n);
     
-    // Use stack-allocated aligned buffer for SIMD
     simd::AlignedFloats regrets_f;
     infoset.decompress_regrets(regrets_f.ptr());
     
-    // Use SIMD regret matching (sum + normalize)
+    // CFR+: Ensure non-negative regrets (already done by sum_positive in SIMD)
     simd::regret_match(regrets_f.ptr(), strategy.data(), n);
     
     return strategy;
@@ -167,7 +202,7 @@ int OptimizedMCCFRSolver::deal_random_card(const std::vector<bool>& used) {
 }
 
 float OptimizedMCCFRSolver::calculate_payoff(const GameState& state) {
-    if (state.history_count > 0 && state.history[state.history_count - 1] == 'F') {
+    if (state.last_action == 'F') {
         int folder = state.acting_player;
         if (folder == 0) {
             return -(STARTING_STACK - state.p0_stack);
@@ -297,6 +332,8 @@ float OptimizedMCCFRSolver::mccfr(GameState state, int training_player, int iter
 }
 
 std::vector<float> OptimizedMCCFRSolver::get_strategy(const GameState& state, int player) {
+    // Ensure hashes are valid (transient cache update)
+    const_cast<GameState&>(state).update_street_hashes();
     InfosetKey key = get_infoset_key(state, player);
     
     if (infosets_.find(key) == infosets_.end()) {
@@ -477,6 +514,7 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
                     break;
                 }
                 
+                // Progress reporting (thread 0 only)
                 if (thread_id == 0 && i % report_interval == 0 && i > 0) {
                     auto now = std::chrono::high_resolution_clock::now();
                     auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - training_start).count();
@@ -484,17 +522,25 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
                     float its_per_sec = (float)i / std::max(1.0, (double)elapsed);
                     
                     std::cout << "[PROGRESS] " << std::fixed << std::setprecision(1) 
-                              << progress << "% (" << i << "/" << my_iters << ") "
-                              << "- " << (int)its_per_sec << " it/s "
-                              << "- Infosets: " << thread_solvers[thread_id].infosets_.size()
-                              << " - Elapsed: " << elapsed << "s" << std::endl;
+                            << progress << "% (" << i << "/" << my_iters << ") "
+                            << "- " << (int)its_per_sec << " it/s "
+                            << "- Infosets: " << thread_solvers[thread_id].infosets_.size()
+                            << " - Elapsed: " << elapsed << "s" << std::endl;
                 }
                 
+                // Pruning (thread 0 only)
                 if (i > 0 && i % PRUNE_INTERVAL == 0 && thread_id == 0) {
                     std::cout << "[PRUNE] Iteration " << i << " - Running pruning..." << std::endl;
                     thread_solvers[thread_id].prune_infosets();
                 }
                 
+                // CFR+ and Discounting (thread 0 only, to avoid conflicts)
+                if (thread_id == 0 && i > 0 && i % DISCOUNT_INTERVAL == 0) {
+                    int global_iter = i * num_threads; // Approximate global iteration count
+                    thread_solvers[thread_id].apply_cfr_enhancements(global_iter);
+                }
+                
+                // Sample hands from ranges
                 std::vector<bool> dead_cards(52, false);
                 for (int c : board) dead_cards[c] = true;
                 
@@ -531,6 +577,9 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
                     iter_state.p0_card2 = villain_hand.second;
                 }
                 
+                iter_state.update_street_hashes();
+                
+                // Linear CFR weighting (already implemented)
                 int iter_weight = std::max(1, i);
                 thread_solvers[thread_id].mccfr(iter_state, i % 2, iter_weight);
             }
@@ -581,9 +630,19 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
     std::cout << "Total training time: " << training_duration << " seconds" << std::endl;
     std::cout << "Iterations per second: " << (iterations / std::max(1.0, (double)training_duration)) << std::endl;
     
+    // Add this debugging version to your solve_with_ranges function
+// Replace the strategy computation section at the end
+
     if (target_h1 != -1) {
         std::cout << "\n[STRATEGY] Computing strategy for target hand..." << std::endl;
         GameState display_state = base_state;
+        
+        std::cout << "[DEBUG] base_state before modification:" << std::endl;
+        std::cout << "  p0_card1=" << display_state.p0_card1 << ", p0_card2=" << display_state.p0_card2 << std::endl;
+        std::cout << "  p1_card1=" << display_state.p1_card1 << ", p1_card2=" << display_state.p1_card2 << std::endl;
+        std::cout << "  betting_round=" << display_state.betting_round << std::endl;
+        std::cout << "  board_count=" << display_state.board_count << std::endl;
+        
         if (hero_position == 0) {
             display_state.p0_card1 = target_h1;
             display_state.p0_card2 = target_h2;
@@ -591,6 +650,10 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
             display_state.p1_card1 = target_h1;
             display_state.p1_card2 = target_h2;
         }
+        
+        std::cout << "[DEBUG] After setting hero cards:" << std::endl;
+        std::cout << "  p0_card1=" << display_state.p0_card1 << ", p0_card2=" << display_state.p0_card2 << std::endl;
+        std::cout << "  p1_card1=" << display_state.p1_card1 << ", p1_card2=" << display_state.p1_card2 << std::endl;
         
         if (display_state.is_chance_node()) {
             std::cout << "[STRATEGY] Handling chance node..." << std::endl;
@@ -619,15 +682,59 @@ void OptimizedMCCFRSolver::solve_with_ranges(int hero_position, const std::vecto
             display_state.acting_player = 0;
         }
         
+        // Update hashes before lookup
+        display_state.update_street_hashes();
+        
+        std::cout << "[DEBUG] After update_street_hashes:" << std::endl;
+        std::cout << "  street_hashes[0]=" << display_state.street_hashes[0] << std::endl;
+        std::cout << "  street_hashes[1]=" << display_state.street_hashes[1] << std::endl;
+        std::cout << "  history_hash=" << display_state.history_hash << std::endl;
+        
+        InfosetKey key = get_infoset_key(display_state, hero_position);
+        std::cout << "[DEBUG] Looking up infoset key:" << std::endl;
+        std::cout << "  cards_board=" << key.cards_board << std::endl;
+        std::cout << "  history=" << key.history << std::endl;
+        
+        bool found = (infosets_.find(key) != infosets_.end());
+        std::cout << "[DEBUG] Infoset found in map: " << (found ? "YES" : "NO") << std::endl;
+        
+        if (!found) {
+            // Let's check what keys ARE in the map for this hero position
+            std::cout << "[DEBUG] Searching for similar infosets..." << std::endl;
+            int similar_count = 0;
+            int same_history_count = 0;
+            int same_cards_count = 0;
+            
+            for (const auto& pair : infosets_) {
+                if (pair.first.history == key.history) {
+                    same_history_count++;
+                    if (similar_count < 5) {
+                        std::cout << "  Similar (same history): cards_board=" 
+                                << pair.first.cards_board << std::endl;
+                    }
+                    similar_count++;
+                }
+                if (pair.first.cards_board == key.cards_board) {
+                    same_cards_count++;
+                }
+            }
+            
+            std::cout << "[DEBUG] Found " << same_history_count 
+                    << " infosets with same history_hash" << std::endl;
+            std::cout << "[DEBUG] Found " << same_cards_count 
+                    << " infosets with same cards_board hash" << std::endl;
+            std::cout << "[DEBUG] Total infosets in map: " << infosets_.size() << std::endl;
+        }
+        
         std::vector<float> strategy = get_strategy(display_state, hero_position);
         std::vector<Action> legal = display_state.get_legal_actions();
         
         std::cout << "\n=== Strategy for " << card_to_string(target_h1) 
-                  << card_to_string(target_h2) << " ===" << std::endl;
+                << card_to_string(target_h2) << " ===" << std::endl;
         for (size_t i = 0; i < legal.size(); i++) {
             std::cout << std::left << std::setw(15) << action_to_string(legal[i])
-                      << ": " << std::fixed << std::setprecision(1) 
-                      << (strategy[i] * 100) << "%" << std::endl;
+                    << ": " << std::fixed << std::setprecision(1) 
+                    << (strategy[i] * 100) << "%" << std::endl;
         }
     }
     
