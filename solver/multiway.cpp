@@ -18,6 +18,7 @@ MultiwayGameState::MultiwayGameState(int num_players_)
         player_stacks[i] = STARTING_STACK;
         player_invested_this_round[i] = 0;
         street_hashes[i] = 14695981039346656037ULL;
+        players_have_acted[i] = false;  // ADD THIS
     }
     
     board_count = 0;
@@ -25,23 +26,16 @@ MultiwayGameState::MultiwayGameState(int num_players_)
     
     // Post blinds
     if (num_players >= 2) {
-        // Small blind (position 0)
         player_stacks[0] = STARTING_STACK - BLIND_SB;
         player_invested_this_round[0] = BLIND_SB;
         
-        // Big blind (position 1)
         player_stacks[1] = STARTING_STACK - BLIND_BB;
         player_invested_this_round[1] = BLIND_BB;
         
         pot = BLIND_SB + BLIND_BB;
     }
     
-    // Action starts UTG (position 2) preflop, or SB (position 0) postflop
     acting_player = (num_players > 2) ? 2 : 0;
-
-    for (int i = 0; i < MAX_PLAYERS; i++) {
-        players_have_acted[i] = false;
-    }
 }
 
 void MultiwayGameState::add_history(char c) {
@@ -121,7 +115,6 @@ bool MultiwayGameState::is_chance_node() const {
 bool MultiwayGameState::betting_round_complete() const {
     if (num_active_players <= 1) return true;
     
-    // Find highest investment this round
     float max_invested = 0;
     for (int i = 0; i < num_players; i++) {
         if (player_active[i]) {
@@ -129,7 +122,6 @@ bool MultiwayGameState::betting_round_complete() const {
         }
     }
     
-    // Check if all active players have matched AND have acted
     for (int i = 0; i < num_players; i++) {
         if (!player_active[i]) continue;
         

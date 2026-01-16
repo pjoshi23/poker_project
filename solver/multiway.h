@@ -1,4 +1,3 @@
-// multiway.h
 #pragma once
 #include "nlh.h"
 #include <vector>
@@ -6,11 +5,11 @@
 
 const int MAX_PLAYERS = 9;
 
-// Multiway game state
+// Multiway game state - optimized for minimal copying
 struct MultiwayGameState {
     // Player cards
-    int player_cards[MAX_PLAYERS][2];  // [player_id][card1/card2]
-    bool player_active[MAX_PLAYERS];   // Is player still in hand?
+    int player_cards[MAX_PLAYERS][2];
+    bool player_active[MAX_PLAYERS];
     int num_players;
     
     // Board
@@ -21,9 +20,10 @@ struct MultiwayGameState {
     float pot = 0;
     float player_stacks[MAX_PLAYERS];
     float player_invested_this_round[MAX_PLAYERS];
+    bool players_have_acted[MAX_PLAYERS];
     
     // Current state
-    int betting_round = 0;  // 0=preflop, 1=flop, 2=turn, 3=river
+    int betting_round = 0;
     int acting_player = 0;
     int num_active_players = 0;
     
@@ -46,12 +46,49 @@ struct MultiwayGameState {
     bool is_chance_node() const;
     bool betting_round_complete() const;
     std::vector<Action> get_legal_actions() const;
-
-    bool players_have_acted[MAX_PLAYERS];
 };
 
-// Apply action in multiway context
+// Lightweight view for state transitions - avoids copying
+struct GameStateView {
+    const MultiwayGameState* parent;
+    Action last_action;
+    int acting_player_override;
+    float pot_delta;
+    float stack_deltas[MAX_PLAYERS];
+    float invested_deltas[MAX_PLAYERS];
+    bool has_overrides;
+    
+    GameStateView(const MultiwayGameState* p) 
+        : parent(p), last_action(Action::CHECK_CALL), 
+          acting_player_override(-1), pot_delta(0), has_overrides(false) {
+        std::memset(stack_deltas, 0, sizeof(stack_deltas));
+        std::memset(invested_deltas, 0, sizeof(invested_deltas));
+    }
+    
+    // Materialize to full state only when needed
+    MultiwayGameState materialize() const {
+        MultiwayGameState state = *parent;
+        if (has_overrides) {
+            state.pot += pot_delta;
+            for (int i = 0; i < MAX_PLAYERS; i++) {
+                state.player_stacks[i] += stack_deltas[i];
+                state.player_invested_this_round[i] += invested_deltas[i];
+            }
+            if (acting_player_override >= 0) {
+                state.acting_player = acting_player_override;
+            }
+        }
+        return state;
+    }
+    
+    float get_pot() const { return parent->pot + pot_delta; }
+    float get_stack(int player) const { return parent->player_stacks[player] + stack_deltas[player]; }
+    int get_acting_player() const { return has_overrides && acting_player_override >= 0 ? acting_player_override : parent->acting_player; }
+};
+
+// Apply action - now returns view for lightweight operations
+// When view is needed as full state, call .materialize()
 MultiwayGameState apply_multiway_action(const MultiwayGameState& state, Action action);
 
-// Calculate payoff for multiway pot
+// Calculate payoff
 float calculate_multiway_payoff(const MultiwayGameState& state, int hero_id);

@@ -32,7 +32,8 @@ void MultiwaySolver::prune_infosets() {
     size_t before = infosets_.size();
     auto it = infosets_.begin();
     while (it != infosets_.end()) {
-        if (!it->second.should_keep(MIN_VISIT_COUNT, REGRET_PRUNE_THRESHOLD)) {
+        auto pair = *it;
+        if (!pair.second.should_keep(MIN_VISIT_COUNT, REGRET_PRUNE_THRESHOLD)) {
             it = infosets_.erase(it);
             pruned_count_++;
         } else {
@@ -49,7 +50,8 @@ void MultiwaySolver::prune_infosets() {
 
 void MultiwaySolver::apply_cfr_enhancements(int current_iteration) {
     if (USE_CFR_PLUS) {
-        for (auto& pair : infosets_) {
+        for (auto it = infosets_.begin(); it != infosets_.end(); ++it) {
+            auto pair = *it;
             CompactInfoSet& infoset = pair.second;
             simd::AlignedFloats regrets;
             infoset.decompress_regrets(regrets.ptr());
@@ -66,7 +68,8 @@ void MultiwaySolver::apply_cfr_enhancements(int current_iteration) {
         float regret_discount = std::pow(t_ratio, REGRET_DISCOUNT_ALPHA);
         float strategy_discount = std::pow(t_ratio, STRATEGY_DISCOUNT_BETA);
         
-        for (auto& pair : infosets_) {
+        for (auto it = infosets_.begin(); it != infosets_.end(); ++it) {
+            auto pair = *it;
             CompactInfoSet& infoset = pair.second;
             
             simd::AlignedFloats regrets;
@@ -93,7 +96,8 @@ void MultiwaySolver::apply_cfr_enhancements(int current_iteration) {
 CompactInfoSet& MultiwaySolver::get_or_create_infoset(const InfosetKey& key, int num_actions) {
     auto it = infosets_.find(key);
     if (it != infosets_.end()) {
-        return it->second;
+        auto pair = *it;
+        return pair.second;
     }
     
     size_t needed = CompactInfoSet::memory_size(num_actions);
@@ -111,7 +115,8 @@ void MultiwaySolver::merge(const MultiwaySolver& other) {
     
     size_t merged = 0, created = 0;
     
-    for (const auto& pair : other.infosets_) {
+    for (auto it = other.infosets_.begin(); it != other.infosets_.end(); ++it) {
+        auto pair = *it;
         const InfosetKey& key = pair.first;
         const CompactInfoSet& other_info = pair.second;
         

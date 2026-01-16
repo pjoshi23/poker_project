@@ -4,7 +4,7 @@
 #include "compact_infoset.h"
 #include "infoset_pool.h"
 #include "simd_utils.h"
-#include <unordered_map>
+#include "flat_hash_map.h"
 #include <vector>
 #include <thread>
 
@@ -50,7 +50,8 @@ public:
     void apply_cfr_enhancements(int current_iteration);
     
 private:
-    std::unordered_map<InfosetKey, CompactInfoSet, InfosetKeyHash> infosets_;
+    // OPTIMIZATION: Use FlatHashMap instead of std::unordered_map
+    FlatHashMap<InfosetKey, CompactInfoSet, InfosetKeyHash> infosets_;
     InfoSetPool pool_;
     size_t pruned_count_ = 0;
     
